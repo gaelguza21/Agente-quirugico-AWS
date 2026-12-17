@@ -1,0 +1,290 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Sistema inteligente omnicanal de agenda de quirofanos y habitaciones postoperatorias.
+  Arquitectura 100% Serverless (Lambda Function URL + DynamoDB Single-Table + Streams + S3 Datalake).
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Entorno de despliegue (dev o prod).
+  GhlWebhookSecret:
+    Type: String
+    NoEcho: true
+    Description: Clave secreta validada en el header x-webhook-secret de los webhooks de GoHighLevel.
+  GhlApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Private Integration Token (API v2) de GoHighLevel.
+  GhlLocationId:
+    Type: String
+    Default: ''
+    Description: Location ID de GoHighLevel para calendarios y conversaciones.
+  GeminiApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: API Key de Google AI Studio (Gemini).
+  GeminiModel:
+    Type: String
+    Default: gemini-4-hydrogen
+    Description: Modelo Gemini utilizado para interpretacion semantica y Function Calling.
+  GeminiServiceTier:
+    Type: String
+    Default: flex
+    AllowedValues:
+      - flex
+      - standard
+      - priority
+    Description: Tier de inferencia de Gemini (flex reduce 50% el costo a cambio de mayor latencia asincrona).
+  HospitalRoundingMinutes:
+    Type: Number
+    Default: 15
+    AllowedValues:
+      - 5
+      - 15
+    Description: Multiplo de minutos al que se redondea hacia arriba la duracion quirurgica.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    Tracing: Active
+    Environment:
+      Variables:
+        NODE_OPTIONS: --enable-source-maps
+        ENVIRONMENT: !Ref Environment
+        DYNAMO_TABLE_NAME: !Ref HospitalQuirurgicoTable
+        HOSPITAL_ROUNDING_MINUTES: !Ref HospitalRoundingMinutes
+        LOCK_TTL_SECONDS: '600'
+        IDEMPOTENCY_TTL_SECONDS: '600'
+        HOSPITAL_TIMEZONE: America/Los_Angeles
+
+Resources:
+  HospitalQuirurgicoTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Unica fuente de verdad OLTP en tiempo real con Single-Table Design para catalogos, perfiles medicos, reservas, locks TTL e idempotencia.
+        must: Mantener BillingMode PAY_PER_REQUEST, TTL en atributo ttl, Streams NEW_AND_OLD_IMAGES y DeletionPolicy Retain para proteger reservas clinicas.
+    Properties:
+      TableName: !Sub "${AWS::StackName}-HospitalQuirurgico"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  DatalakeBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Datalake OLAP en S3 para eventos historicos de reservas y 6 timestamps analiticos exportados desde DynamoDB Streams (consumidos por Athena).
+        must: Bloquear acceso publico, cifrar en reposo, habilitar versionado y retener datos al eliminar el stack.
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-datalake-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+
+  DatalakeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Exige cifrado en transito (HTTPS/TLS) para cualquier acceso al bucket del datalake.
+        must: Denegar cualquier peticion donde aws:SecureTransport sea false.
+    Properties:
+      Bucket: !Ref DatalakeBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DatalakeBucket.Arn
+              - !Sub "${DatalakeBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  WebhookGhlFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Entrypoint HTTPS directo via Lambda Function URL (sin API Gateway). Responde 202 Accepted en <300ms a GoHighLevel y delega el agente Gemini Flex de forma asincrona a AgentWorkerFunction.
+        must: Validar x-webhook-secret en tiempo constante, garantizar idempotencia por message_id, sincronizar CALENDAR_SYNC y mantener timeout corto sin bloquear webhooks de GHL.
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-webhookGhl"
+      CodeUri: ../dist/handlers
+      Handler: webhookGhl.handler
+      Timeout: 15
+      MemorySize: 256
+      FunctionUrlConfig:
+        AuthType: NONE
+      Environment:
+        Variables:
+          GHL_WEBHOOK_SECRET: !Ref GhlWebhookSecret
+          AGENT_WORKER_FUNCTION_NAME: !Ref AgentWorkerFunction
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DynamoDBIngressAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource: !GetAtt HospitalQuirurgicoTable.Arn
+            - Sid: InvokeAgentWorkerAsync
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt AgentWorkerFunction.Arn
+
+  WebhookGhlLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${WebhookGhlFunction}"
+      RetentionInDays: 30
+
+  AgentWorkerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Worker asincrono con timeout extendido (600s) que ejecuta Gemini en modo Flex (50% ahorro) y las herramientas deterministas contra DynamoDB y GHL sin provocar timeouts en GoHighLevel.
+        must: Mantener MaximumRetryAttempts en 0 para evitar respuestas duplicadas al usuario y permisos minimos sobre HospitalQuirurgicoTable.
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-agentWorker"
+      CodeUri: ../dist/handlers
+      Handler: agentWorker.handler
+      Timeout: 600
+      MemorySize: 512
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      Environment:
+        Variables:
+          GHL_API_KEY: !Ref GhlApiKey
+          GHL_LOCATION_ID: !Ref GhlLocationId
+          GHL_API_BASE_URL: https://services.leadconnectorhq.com
+          GHL_DOCTOR_TAG: doctor
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          GEMINI_MODEL: !Ref GeminiModel
+          GEMINI_SERVICE_TIER: !Ref GeminiServiceTier
+          GEMINI_TIMEOUT_MS: '300000'
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DynamoDBOperationalAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:TransactWriteItems
+              Resource: !GetAtt HospitalQuirurgicoTable.Arn
+
+  AgentWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AgentWorkerFunction}"
+      RetentionInDays: 30
+
+  StreamWorkerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Procesador asincrono de DynamoDB Streams para exportar eventos analiticos (6 timestamps) a S3 y detectar alertas de efecto domino.
+        must: Consumir unicamente el Stream de HospitalQuirurgicoTable y escribir solo bajo el bucket DatalakeBucket.
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-streamWorker"
+      CodeUri: ../dist/handlers
+      Handler: streamWorker.handler
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          DATALAKE_BUCKET_NAME: !Ref DatalakeBucket
+      Events:
+        DynamoDBStreamEvent:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt HospitalQuirurgicoTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 25
+            MaximumRetryAttempts: 3
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DatalakeWriteAccess
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${DatalakeBucket.Arn}/*"
+            - Sid: DynamoDBReadForAlerts
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt HospitalQuirurgicoTable.Arn
+
+  StreamWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${StreamWorkerFunction}"
+      RetentionInDays: 30
+
+Outputs:
+  WebhookFunctionUrl:
+    Description: URL HTTPS directa de la Lambda Function URL para configurar en GoHighLevel Workflows.
+    Value: !GetAtt WebhookGhlFunctionUrl.FunctionUrl
+  DynamoTableName:
+    Description: Nombre de la tabla DynamoDB principal (Single-Table Design).
+    Value: !Ref HospitalQuirurgicoTable
+  DynamoTableStreamArn:
+    Description: ARN del Stream de DynamoDB.
+    Value: !GetAtt HospitalQuirurgicoTable.StreamArn
+  DatalakeBucketName:
+    Description: Nombre del bucket S3 para analitica OLAP (Athena).
+    Value: !Ref DatalakeBucket
