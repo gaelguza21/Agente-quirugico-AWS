@@ -281,5 +281,58 @@ describe('Motor determinista de agenda (scheduler)', () => {
     expect(formatLocalIsoWithOffset('2026-07-17', '08:00', 'America/Los_Angeles')).toBe(
       '2026-07-17T08:00:00-07:00',
     );
+    // Cruce de medianoche (ej. recuperacion de 6h despues de bypass en la tarde)
+    expect(formatLocalIsoWithOffset('2026-12-21', '24:30', 'America/Los_Angeles')).toBe(
+      '2026-12-22T00:30:00-08:00',
+    );
+  });
+
+  it('evita empalmes del mismo doctor entre quirofanos y respeta margen de 30 min entre cirugias contiguas', () => {
+    const existingForSameDoctor: BookingItem = {
+      PK: 'DATE#2026-12-21',
+      SK: 'BOOK#Q1#07:30#surg1',
+      slot_id: 'surg1',
+      fecha: '2026-12-21',
+      quirofano_id: 'Q1',
+      estado: 'CONFIRMED',
+      canal_origen: 'IG',
+      doctor_id: doctorBase.doctor_id,
+      procedimiento: 'manga-gastrica',
+      hora_publica_inicio: '07:30',
+      hora_publica_fin: '09:00',
+      bloqueo_real_inicio: '07:30',
+      bloqueo_real_fin: '09:30',
+      ts_solicitud: '2026-12-20T10:00:00Z',
+      hora_agendada_publica: '2026-12-21T07:30:00',
+    };
+
+    const result = findAvailableSlots({
+      fecha: '2026-12-21',
+      doctor: doctorBase,
+      procedimiento: procAmbulatorio,
+      quirofanos: baseOrs,
+      habitaciones: baseRooms,
+      existingBookings: [existingForSameDoctor],
+      doctorTurnaroundMin: 30,
+    });
+
+    expect(result.disponible).toBe(true);
+    // Aunque Q2 esta libre a las 07:00, el mismo doctor termina a las 09:00 + 30 min de margen => 09:30
+    expect(result.opciones[0]?.hora_publica_inicio).toBe('09:30');
+  });
+
+  it('permite encadenar una segunda cirugia contigua usando horaMinimaInicio', () => {
+    const result = findAvailableSlots({
+      fecha: '2026-12-21',
+      doctor: doctorBase,
+      procedimiento: procAmbulatorio,
+      quirofanos: baseOrs,
+      habitaciones: baseRooms,
+      existingBookings: [],
+      horaMinimaInicio: '09:30',
+    });
+
+    expect(result.disponible).toBe(true);
+    expect(result.opciones[0]?.hora_publica_inicio).toBe('09:30');
   });
 });

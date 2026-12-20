@@ -87,6 +87,19 @@ function createInMemoryDynamoMock(): DynamoDBDocumentClient {
         return { Attributes: updated };
       }
 
+      if (name === 'QueryCommand') {
+        const vals = (input.ExpressionAttributeValues ?? {}) as Record<string, unknown>;
+        const pk = String(vals[':pk'] ?? '');
+        const prefix = String(vals[':prefix'] ?? '');
+        const items: Record<string, unknown>[] = [];
+        for (const item of store.values()) {
+          if (String(item.PK) === pk && String(item.SK).startsWith(prefix)) {
+            items.push({ ...item });
+          }
+        }
+        return { Items: items };
+      }
+
       return {};
     },
   };
@@ -243,5 +256,95 @@ describe('Control de concurrencia, locks TTL e idempotencia (DynamoRepo)', () =>
 
     expect(first).toBe(true);
     expect(second).toBe(false);
+  });
+
+  it('consulta solo las citas confirmadas y aun vigentes de un doctor', async () => {
+    const repo = new DynamoRepo({
+      tableName: 'HospitalQuirurgicoTest',
+      client: createInMemoryDynamoMock(),
+    });
+    const nowEpoch = 1797790000;
+
+    const makeBooking = (overrides: Partial<BookingItem> & { fecha: string; slot_id: string; hora_publica_inicio: string; hora_publica_fin: string; quirofano_id: string }): BookingItem => ({
+      PK: `DATE#${overrides.fecha}`,
+      SK: buildBookingSk(overrides.quirofano_id, overrides.hora_publica_inicio, overrides.slot_id),
+      estado: 'LOCKED',
+      canal_origen: 'IG',
+      doctor_id: 'doc-01',
+      procedimiento: 'manga-gastrica',
+      bloqueo_real_inicio: overrides.hora_publica_inicio,
+      bloqueo_real_fin: overrides.hora_publica_fin,
+      ts_solicitud: '2026-12-20T10:00:00Z',
+      hora_agendada_publica: `${overrides.fecha}T${overrides.hora_publica_inicio}:00`,
+      ttl: nowEpoch + 600,
+      ...overrides,
+    });
+
+    const past = makeBooking({
+      fecha: '2026-12-19',
+      slot_id: 'past-1',
+      quirofano_id: 'Q1',
+      hora_publica_inicio: '09:00',
+      hora_publica_fin: '10:30',
+    });
+    await repo.createSlotLock(past);
+    await repo.confirmSlotLock({ fecha: past.fecha, sk: past.SK, paciente: { nombre: 'Paciente Pasado' }, nowEpochSeconds: nowEpoch });
+
+    const endedToday = makeBooking({
+      fecha: '2026-12-20',
+      slot_id: 'today-ended',
+      quirofano_id: 'Q1',
+      hora_publica_inicio: '08:00',
+      hora_publica_fin: '09:30',
+    });
+    await repo.createSlotLock(endedToday);
+    await repo.confirmSlotLock({ fecha: endedToday.fecha, sk: endedToday.SK, paciente: { nombre: 'Paciente Terminado' }, nowEpochSeconds: nowEpoch });
+
+    const activeToday = makeBooking({
+      fecha: '2026-12-20',
+      slot_id: 'today-active',
+      quirofano_id: 'Q2',
+      hora_publica_inicio: '15:00',
+      hora_publica_fin: '16:30',
+    });
+    await repo.createSlotLock(activeToday);
+    await repo.confirmSlotLock({ fecha: activeToday.fecha, sk: activeToday.SK, paciente: { nombre: 'Ana Vigente' }, nowEpochSeconds: nowEpoch });
+
+    const future = makeBooking({
+      fecha: '2026-12-25',
+      slot_id: 'future-1',
+      quirofano_id: 'Q1',
+      hora_publica_inicio: '10:00',
+      hora_publica_fin: '11:30',
+    });
+    await repo.createSlotLock(future);
+    await repo.confirmSlotLock({ fecha: future.fecha, sk: future.SK, paciente: { nombre: 'Luis Futuro' }, nowEpochSeconds: nowEpoch });
+
+    const cancelledFuture = makeBooking({
+      fecha: '2026-12-26',
+      slot_id: 'future-cancel',
+      quirofano_id: 'Q1',
+      hora_publica_inicio: '10:00',
+      hora_publica_fin: '11:30',
+    });
+    await repo.createSlotLock(cancelledFuture);
+    await repo.confirmSlotLock({ fecha: cancelledFuture.fecha, sk: cancelledFuture.SK, paciente: { nombre: 'Cancelado' }, nowEpochSeconds: nowEpoch });
+    await repo.cancelBooking(cancelledFuture.fecha, cancelledFuture.SK, 'CANCELADA_POR_DOCTOR');
+
+    const upcoming = await repo.getUpcomingDoctorBookings({
+      doctorId: 'doc-01',
+      currentDate: '2026-12-20',
+      currentTime: '14:00',
+    });
+
+    expect(upcoming.map((b) => b.slot_id)).toEqual(['today-active', 'future-1']);
+
+    const onlyDec25 = await repo.getUpcomingDoctorBookings({
+      doctorId: 'doc-01',
+      currentDate: '2026-12-20',
+      currentTime: '14:00',
+      fecha: '2026-12-25',
+    });
+    expect(onlyDec25.map((b) => b.slot_id)).toEqual(['future-1']);
   });
 });

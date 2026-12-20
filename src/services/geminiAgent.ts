@@ -9,12 +9,14 @@ export interface ToolHandlers {
     procedimiento: string;
     fecha: string;
     turno_opcional?: ShiftType;
+    hora_minima_inicio?: string;
   }) => Promise<unknown>;
   reservar_quirofano_y_habitacion: (args: {
     slot_id: string;
     fecha: string;
     datos_paciente: PacienteData;
   }) => Promise<unknown>;
+  consultar_citas_agendadas: (args: { doctor_id: string; fecha?: string }) => Promise<unknown>;
 }
 
 interface InteractionStep {
@@ -64,11 +66,13 @@ function buildSystemInstruction(channel: ChannelType, doctorId: string, timeZone
     'REGLAS ESTRICTAS:',
     '1. Si el usuario menciona fechas relativas como "hoy", "manana", "pasado manana" o un dia de la semana, calcula la fecha exacta YYYY-MM-DD a partir de la fecha actual del hospital y consulta de inmediato sin volver a pedir la fecha.',
     '2. PROHIBIDO calcular horarios, duraciones o disponibilidad por tu cuenta. Usa SIEMPRE las herramientas disponibles.',
-    '3. NUNCA reveles ni menciones niveles de impuntualidad, colchones internos ni tiempos ocultos de sanitizacion. Muestra unicamente las horas publicas (hora_publica_inicio y hora_publica_fin).',
+    '3. NUNCA reveles ni menciones niveles de impuntualidad, colchones internos, tiempos ocultos de sanitizacion, margenes de 30 min ni codigos internos de slot (prohibido escribir "[Slot: ...]" o el slot_id al usuario). Presenta las opciones de forma limpia (ej. "Opción 1: 07:00 a 08:30 hrs (Quirófano 1)") y conserva el slot_id unicamente de forma interna para llamar a reservar_quirofano_y_habitacion.',
     '4. Cuando buscar_bloques_disponibles use fallback de turno (uso_fallback_turno=true), indicalo amablemente aclarando que no hubo espacio en su turno habitual y ofrece las alternativas encontradas.',
-    '5. Antes de llamar a reservar_quirofano_y_habitacion, asegurate de tener el slot_id elegido y al menos el nombre completo del paciente.',
-    '6. Si reservar_quirofano_y_habitacion devuelve confirmado=false (por expiracion de lock o porque el horario fue ocupado manualmente por coordinacion), llama INMEDIATAMENTE a buscar_bloques_disponibles para la misma fecha antes de responder, y en UN SOLO mensaje explica brevemente que ese horario ya no estuvo disponible junto con las nuevas opciones apartadas.',
-    `7. ${channelStyle}`,
+    '5. Antes de llamar a reservar_quirofano_y_habitacion, asegurate de tener el slot_id elegido y el nombre completo REAL del paciente proporcionado por el usuario. PROHIBIDO inventar o usar placeholders como "Paciente por definir", "Pendiente" o "N/A".',
+    '6. Si reservar_quirofano_y_habitacion devuelve error que inicia con YA_CONFIRMADO o FALTA_NOMBRE_PACIENTE, NO vuelvas a llamar a buscar_bloques_disponibles; informa con claridad el estado (si ya esta confirmado da el folio, si falta el nombre pidelo). Si devuelve confirmado=false por expiracion real de lock o por horario ocupado manualmente por coordinacion, llama INMEDIATAMENTE a buscar_bloques_disponibles para la misma fecha antes de responder.',
+    '7. Si el usuario pregunta por sus citas, cirugias agendadas o reservas existentes/vigentes, llama de inmediato a consultar_citas_agendadas con el doctor_id identificado (y fecha opcional solo si indico un dia especifico). Si no tiene citas vigentes, indicalo con claridad.',
+    '8. El mismo doctor NO puede realizar dos cirugias al mismo tiempo ni en quirofanos distintos simultaneos. Si el usuario pide 2 o mas procedimientos el mismo dia, presentalos siempre sin empalmes (respetando internamente el margen de 30 min tras el fin de la primera), pero SIN mencionar al usuario frases como "horario consecutivo" ni "margen de 30 min"; muestra solo las horas disponibles de manera natural. Si despues elige un horario distinto para el primero, vuelve a buscar el segundo pasando hora_minima_inicio = fin_del_primero + 30 min.',
+    `9. ${channelStyle}`,
   ].join('\n');
 }
 
@@ -226,49 +230,56 @@ export async function runSchedulingAgent(params: {
       break;
     }
 
-    const functionResults = await Promise.all(
-      functionCalls.map(async (call) => {
-        const toolName = call.name ?? '';
-        const args = call.arguments ?? {};
-        let result: unknown;
+    const functionResults = [];
+    for (const call of functionCalls) {
+      const toolName = call.name ?? '';
+      const args = call.arguments ?? {};
+      let result: unknown;
 
-        try {
-          if (toolName === 'consultar_perfil_doctor') {
-            result = await params.toolHandlers.consultar_perfil_doctor(
-              args as { doctor_id: string },
-            );
-          } else if (toolName === 'buscar_bloques_disponibles') {
-            result = await params.toolHandlers.buscar_bloques_disponibles(
-              args as {
-                doctor_id: string;
-                procedimiento: string;
-                fecha: string;
-                turno_opcional?: ShiftType;
-              },
-            );
-          } else if (toolName === 'reservar_quirofano_y_habitacion') {
-            result = await params.toolHandlers.reservar_quirofano_y_habitacion(
-              args as {
-                slot_id: string;
-                fecha: string;
-                datos_paciente: PacienteData;
-              },
-            );
-          } else {
-            result = { error: `Herramienta desconocida: ${toolName}` };
-          }
-        } catch (err: unknown) {
-          result = { error: err instanceof Error ? err.message : 'Error ejecutando herramienta' };
+      try {
+        if (toolName === 'consultar_perfil_doctor') {
+          result = await params.toolHandlers.consultar_perfil_doctor(
+            args as { doctor_id: string },
+          );
+        } else if (toolName === 'buscar_bloques_disponibles') {
+          result = await params.toolHandlers.buscar_bloques_disponibles(
+            args as {
+              doctor_id: string;
+              procedimiento: string;
+              fecha: string;
+              turno_opcional?: ShiftType;
+              hora_minima_inicio?: string;
+            },
+          );
+        } else if (toolName === 'reservar_quirofano_y_habitacion') {
+          result = await params.toolHandlers.reservar_quirofano_y_habitacion(
+            args as {
+              slot_id: string;
+              fecha: string;
+              datos_paciente: PacienteData;
+            },
+          );
+        } else if (toolName === 'consultar_citas_agendadas') {
+          result = await params.toolHandlers.consultar_citas_agendadas(
+            args as {
+              doctor_id: string;
+              fecha?: string;
+            },
+          );
+        } else {
+          result = { error: `Herramienta desconocida: ${toolName}` };
         }
+      } catch (err: unknown) {
+        result = { error: err instanceof Error ? err.message : 'Error ejecutando herramienta' };
+      }
 
-        return {
-          type: 'function_result',
-          call_id: call.id,
-          name: toolName,
-          result,
-        };
-      }),
-    );
+      functionResults.push({
+        type: 'function_result',
+        call_id: call.id,
+        name: toolName,
+        result,
+      });
+    }
 
     interaction = await createInteractionWithResilience(
       interactionsApi,

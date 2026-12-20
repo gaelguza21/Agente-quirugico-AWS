@@ -111,10 +111,13 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
 
   const roundingMinutes = Number(process.env.HOSPITAL_ROUNDING_MINUTES ?? '15');
   const lockTtlSeconds = Number(process.env.LOCK_TTL_SECONDS ?? '600');
+  const doctorTurnaroundMin = Number(process.env.DOCTOR_TURNAROUND_MIN ?? '30');
   const serviceTier = process.env.GEMINI_SERVICE_TIER ?? 'standard';
   const geminiTimeoutMs = Number(process.env.GEMINI_TIMEOUT_MS ?? '25000');
   const hospitalTimezone = process.env.HOSPITAL_TIMEZONE ?? 'America/Los_Angeles';
   const previousInteractionId = await repo.getChatSessionInteractionId(incoming.contactId);
+  // Encadena automaticamente cirugias contiguas cuando se piden 2+ procedimientos en el mismo mensaje
+  const turnChainedMinStartByDate = new Map<string, number>();
 
   // 3. Orquestacion con Gemini (flash-lite standard por defecto para respuestas en ~2s y minimo costo)
   let agentResult: { replyText: string; interactionId?: string };
@@ -140,7 +143,13 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
         };
       },
 
-      buscar_bloques_disponibles: async ({ doctor_id, procedimiento, fecha, turno_opcional }) => {
+      buscar_bloques_disponibles: async ({
+        doctor_id,
+        procedimiento,
+        fecha,
+        turno_opcional,
+        hora_minima_inicio,
+      }) => {
         const [doctor, catalogs, existingBookings] = await Promise.all([
           repo.getDoctorProfile(doctor_id),
           repo.getCatalogs(),
@@ -165,6 +174,15 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           };
         }
 
+        const chainedMin = turnChainedMinStartByDate.get(fecha);
+        const explicitMin = hora_minima_inicio ? parseTimeToMinutes(hora_minima_inicio) : undefined;
+        const effectiveMin =
+          explicitMin !== undefined && chainedMin !== undefined
+            ? Math.max(explicitMin, chainedMin)
+            : explicitMin ?? chainedMin;
+        const effectiveHoraMinima =
+          effectiveMin !== undefined ? formatMinutesToTime(effectiveMin) : undefined;
+
         const nowEpoch = Math.floor(Date.now() / 1000);
         const searchResult = findAvailableSlots({
           fecha,
@@ -174,6 +192,8 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           habitaciones: catalogs.habitaciones,
           existingBookings,
           turnoOpcional: turno_opcional,
+          horaMinimaInicio: effectiveHoraMinima,
+          doctorTurnaroundMin,
           roundingMultipleMin: roundingMinutes,
           nowEpochSeconds: nowEpoch,
         });
@@ -232,6 +252,13 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           }
         }
 
+        const firstLocked = lockedOptions[0];
+        if (firstLocked) {
+          const nextStartMin =
+            parseTimeToMinutes(firstLocked.hora_publica_fin) + doctorTurnaroundMin;
+          turnChainedMinStartByDate.set(fecha, nextStartMin);
+        }
+
         return {
           disponible: lockedOptions.length > 0,
           fecha,
@@ -239,6 +266,7 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           turno_encontrado: searchResult.turno_encontrado,
           uso_fallback_turno: searchResult.uso_fallback_turno,
           vigencia_bloqueo_minutos: Math.floor(lockTtlSeconds / 60),
+          ...(effectiveHoraMinima ? { hora_minima_aplicada: effectiveHoraMinima } : {}),
           opciones: lockedOptions,
         };
       },
@@ -248,12 +276,44 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
         fecha,
         datos_paciente,
       }): Promise<ConfirmationResult> => {
+        const normalizedPatientName = normalizeForSearch(datos_paciente?.nombre ?? '');
+        const invalidPatientNames = new Set([
+          '',
+          'paciente por definir',
+          'por definir',
+          'por confirmar',
+          'pendiente',
+          'sin nombre',
+          'n a',
+          'na',
+          'tbd',
+          'paciente',
+        ]);
+        if (invalidPatientNames.has(normalizedPatientName)) {
+          return {
+            confirmado: false,
+            fecha,
+            error:
+              'FALTA_NOMBRE_PACIENTE: No confirmes ni inventes un nombre. Pide al doctor el nombre completo real del paciente antes de reservar.',
+          };
+        }
+
         const booking = await repo.findBookingBySlotId(fecha, slot_id);
         if (!booking) {
           return {
             confirmado: false,
             fecha,
             error: 'No se encontro el horario solicitado o el bloqueo temporal ya expiro.',
+          };
+        }
+
+        if (booking.estado === 'CONFIRMED') {
+          const existingFolio = `QX-${fecha.replace(/-/g, '')}-${booking.slot_id.toUpperCase()}`;
+          return {
+            confirmado: false,
+            folio: existingFolio,
+            fecha,
+            error: `YA_CONFIRMADO: El horario ${booking.hora_publica_inicio}-${booking.hora_publica_fin} ya fue confirmado previamente con folio ${existingFolio} (paciente registrado: ${booking.paciente?.nombre ?? 'N/A'}). No crees una reserva duplicada.`,
           };
         }
 
@@ -415,6 +475,61 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           hab_inicio: confirmed.hab_inicio,
           hab_fin: confirmed.hab_fin,
           ...(ghlSyncFailed ? { sync_ghl_pendiente: true } : {}),
+        };
+      },
+
+      consultar_citas_agendadas: async ({ doctor_id, fecha }) => {
+        const now = new Date();
+        const currentDate = new Intl.DateTimeFormat('en-CA', {
+          timeZone: hospitalTimezone,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(now);
+        const currentTime = new Intl.DateTimeFormat('en-GB', {
+          timeZone: hospitalTimezone,
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(now);
+
+        const [bookings, catalogs] = await Promise.all([
+          repo.getUpcomingDoctorBookings({
+            doctorId: doctor_id,
+            currentDate,
+            currentTime,
+            fecha,
+          }),
+          repo.getCatalogs(),
+        ]);
+
+        const orNames = new Map(catalogs.quirofanos.map((q) => [q.id, q.nombre]));
+        const roomNames = new Map(catalogs.habitaciones.map((h) => [h.id, h.nombre]));
+        const procNames = new Map(catalogs.procedimientos.map((p) => [p.slug, p.nombre]));
+
+        return {
+          total: bookings.length,
+          fecha_consulta: currentDate,
+          hora_consulta: currentTime,
+          ...(fecha ? { fecha_filtro: fecha } : {}),
+          citas: bookings.map((b) => ({
+            folio: `QX-${b.fecha.replace(/-/g, '')}-${b.slot_id.toUpperCase()}`,
+            fecha: b.fecha,
+            hora_publica_inicio: b.hora_publica_inicio,
+            hora_publica_fin: b.hora_publica_fin,
+            quirofano: orNames.get(b.quirofano_id) ?? b.quirofano_id,
+            procedimiento: procNames.get(b.procedimiento) ?? b.procedimiento,
+            paciente: b.paciente?.nombre ?? 'Por confirmar',
+            ...(b.habitacion_id
+              ? {
+                  habitacion: roomNames.get(b.habitacion_id) ?? b.habitacion_id,
+                  hab_inicio: b.hab_inicio,
+                  hab_fin: b.hab_fin,
+                }
+              : {}),
+            estado: b.estado,
+            canal_origen: b.canal_origen,
+          })),
         };
       },
       },

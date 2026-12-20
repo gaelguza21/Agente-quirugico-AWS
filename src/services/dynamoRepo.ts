@@ -43,6 +43,10 @@ export function buildBookingSk(quirofanoId: string, horaPublicaInicio: string, s
   return `BOOK#${quirofanoId}#${horaPublicaInicio}#${slotId}`;
 }
 
+export function buildDoctorBookingSk(fecha: string, horaPublicaInicio: string, slotId: string): string {
+  return `BOOK#${fecha}#${horaPublicaInicio}#${slotId}`;
+}
+
 export class DynamoRepo {
   private readonly docClient: DynamoDBDocumentClient;
   private readonly tableName: string;
@@ -266,7 +270,65 @@ export class DynamoRepo {
   }
 
   /**
-   * Promueve atomicamente un LOCKED vigente a CONFIRMED, elimina ttl y marca ghl_sync_status = PENDING.
+   * Consulta en O(1) Query todas las reservas confirmadas y aun vigentes de un doctor
+   * usando el indice invertido PK=DOCTOR#<doctor_id>, SK=BOOK#<fecha>#<HH:mm>#<slot_id>.
+   * Opcionalmente filtra por una fecha especifica (YYYY-MM-DD).
+   */
+  async getUpcomingDoctorBookings(params: {
+    doctorId: string;
+    currentDate: string; // YYYY-MM-DD en zona horaria del hospital
+    currentTime: string; // HH:mm en zona horaria del hospital
+    fecha?: string;
+  }): Promise<BookingItem[]> {
+    const prefix = params.fecha ? `BOOK#${params.fecha}#` : 'BOOK#';
+    const result = await this.docClient.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': `DOCTOR#${params.doctorId}`,
+          ':prefix': prefix,
+        },
+      }),
+    );
+
+    const items = (result.Items ?? []) as BookingItem[];
+    return items
+      .filter((b) => {
+        if (b.estado !== 'CONFIRMED') return false;
+        if (params.fecha && b.fecha !== params.fecha) return false;
+        if (b.fecha > params.currentDate) return true;
+        if (b.fecha === params.currentDate && b.hora_publica_fin > params.currentTime) return true;
+        return false;
+      })
+      .sort((a, b) => {
+        const byDate = a.fecha.localeCompare(b.fecha);
+        if (byDate !== 0) return byDate;
+        return a.hora_publica_inicio.localeCompare(b.hora_publica_inicio);
+      });
+  }
+
+  /**
+   * Sincroniza la copia del indice por doctor (PK=DOCTOR#<id>, SK=BOOK#<fecha>#<HH:mm>#<slot_id>)
+   * para permitir consultas directas de citas agendadas sin usar Scan.
+   */
+  async upsertDoctorBookingIndex(booking: BookingItem): Promise<void> {
+    if (!booking.doctor_id || booking.doctor_id === 'INTERNAL_MANUAL') return;
+    await this.docClient.send(
+      new PutCommand({
+        TableName: this.tableName,
+        Item: {
+          ...booking,
+          PK: `DOCTOR#${booking.doctor_id}`,
+          SK: buildDoctorBookingSk(booking.fecha, booking.hora_publica_inicio, booking.slot_id),
+        },
+      }),
+    );
+  }
+
+  /**
+   * Promueve atomicamente un LOCKED vigente a CONFIRMED, elimina ttl, marca ghl_sync_status = PENDING
+   * y actualiza el indice por doctor para consulta rapida de citas vigentes.
    * Patron Fuente de Verdad: siempre se confirma en DynamoDB ANTES de llamar a GHL.
    */
   async confirmSlotLock(params: {
@@ -297,7 +359,9 @@ export class DynamoRepo {
           ReturnValues: 'ALL_NEW',
         }),
       );
-      return result.Attributes as BookingItem;
+      const confirmed = result.Attributes as BookingItem;
+      await this.upsertDoctorBookingIndex(confirmed);
+      return confirmed;
     } catch (error: unknown) {
       if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
         throw new LockExpiredError('El bloqueo temporal del horario expiro o ya fue confirmado.');
@@ -332,12 +396,16 @@ export class DynamoRepo {
         ReturnValues: 'ALL_NEW',
       }),
     );
-    return result.Attributes as BookingItem;
+    const updated = result.Attributes as BookingItem;
+    if (updated?.doctor_id && updated.estado === 'CONFIRMED') {
+      await this.upsertDoctorBookingIndex(updated);
+    }
+    return updated;
   }
 
   /**
    * Cancela una reserva en DynamoDB (ej. rollback por prioridad manual en GHL),
-   * liberando el bloque inmediatamente para futuras busquedas.
+   * liberando el bloque inmediatamente para futuras busquedas y marcando su indice como CANCELLED.
    */
   async cancelBooking(fecha: string, sk: string, reason: string): Promise<BookingItem> {
     const result = await this.docClient.send(
@@ -353,7 +421,11 @@ export class DynamoRepo {
         ReturnValues: 'ALL_NEW',
       }),
     );
-    return result.Attributes as BookingItem;
+    const cancelled = result.Attributes as BookingItem;
+    if (cancelled?.doctor_id) {
+      await this.upsertDoctorBookingIndex(cancelled);
+    }
+    return cancelled;
   }
 
   /**
@@ -378,14 +450,20 @@ export class DynamoRepo {
     );
     if (!target) return false;
 
-    await this.docClient.send(
+    const result = await this.docClient.send(
       new UpdateCommand({
         TableName: this.tableName,
         Key: { PK: target.PK, SK: target.SK },
         UpdateExpression: 'SET estado = :cancelled',
         ExpressionAttributeValues: { ':cancelled': 'CANCELLED' },
+        ReturnValues: 'ALL_NEW',
       }),
     );
+    const updated =
+      (result.Attributes as BookingItem | undefined) ?? { ...target, estado: 'CANCELLED' as const };
+    if (updated.doctor_id) {
+      await this.upsertDoctorBookingIndex(updated);
+    }
     return true;
   }
 

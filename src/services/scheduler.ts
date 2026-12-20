@@ -53,7 +53,21 @@ export function formatLocalIsoWithOffset(
   hhmm: string,
   timeZone: string = 'America/Los_Angeles',
 ): string {
-  const probe = new Date(`${fecha}T12:00:00Z`);
+  const partsTime = hhmm.split(':');
+  const rawHours = Number(partsTime[0] ?? 0);
+  const rawMinutes = Number(partsTime[1] ?? 0);
+  const dayOverflow = Math.floor(rawHours / 24);
+  const normHours = rawHours % 24;
+
+  let effectiveFecha = fecha;
+  if (dayOverflow > 0) {
+    const baseDate = new Date(`${fecha}T12:00:00Z`);
+    baseDate.setUTCDate(baseDate.getUTCDate() + dayOverflow);
+    effectiveFecha = baseDate.toISOString().slice(0, 10);
+  }
+  const effectiveHhmm = `${String(normHours).padStart(2, '0')}:${String(rawMinutes).padStart(2, '0')}`;
+
+  const probe = new Date(`${effectiveFecha}T12:00:00Z`);
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone,
     timeZoneName: 'longOffset',
@@ -61,7 +75,7 @@ export function formatLocalIsoWithOffset(
   const tzName = parts.find((p) => p.type === 'timeZoneName')?.value ?? 'GMT-08:00';
   const match = tzName.match(/GMT([+-]\d{2}:\d{2})/);
   const offset = match ? match[1] : tzName === 'GMT' ? '+00:00' : '-08:00';
-  return `${fecha}T${hhmm}:00${offset}`;
+  return `${effectiveFecha}T${effectiveHhmm}:00${offset}`;
 }
 
 export function roundUpToMultiple(value: number, multiple: number): number {
@@ -157,6 +171,8 @@ export interface FindAvailableSlotsInput {
   habitaciones: HabitacionConfig[];
   existingBookings: BookingItem[];
   turnoOpcional?: ShiftType;
+  horaMinimaInicio?: string; // HH:mm minimo de inicio publico (para encadenar cirugias contiguas)
+  doctorTurnaroundMin?: number; // Margen minimo entre cirugias del mismo doctor (default 30 min)
   roundingMultipleMin?: number;
   stepMinutes?: number;
   maxOptions?: number;
@@ -171,6 +187,9 @@ interface ShiftSearchOutcome {
 function searchInShift(params: {
   fecha: string;
   shift: ShiftType;
+  doctorId: string;
+  doctorTurnaroundMin: number;
+  earliestPublicStartOverrideMin?: number;
   surgeryDurationMin: number;
   impuntualidadBufferMin: number;
   procedimiento: ProcedimientoConfig;
@@ -185,8 +204,16 @@ function searchInShift(params: {
   let hadFreeOrWithoutRoom = false;
 
   // El bloqueo real completo [realStart, realEnd] debe caber dentro del turno.
-  const earliestPublicStart = window.startMin + params.impuntualidadBufferMin;
+  const baseEarliest = window.startMin + params.impuntualidadBufferMin;
+  const earliestPublicStart =
+    params.earliestPublicStartOverrideMin !== undefined
+      ? Math.max(baseEarliest, params.earliestPublicStartOverrideMin)
+      : baseEarliest;
   const latestPublicStart = window.endMin - params.surgeryDurationMin - params.procedimiento.sanitizacion_min;
+
+  const doctorConfirmedBookings = params.activeBookings.filter(
+    (b) => b.doctor_id === params.doctorId && b.estado === 'CONFIRMED',
+  );
 
   for (
     let publicStartMin = earliestPublicStart;
@@ -205,6 +232,20 @@ function searchInShift(params: {
       requiereHabitacion: params.procedimiento.requiere_habitacion,
       estanciaRecuperacionMin: params.procedimiento.estancia_recuperacion_min,
     });
+
+    // 0. El mismo doctor no puede operar en dos quirofanos a la vez y debe respetar margen entre cirugias
+    const doctorIsFree = doctorConfirmedBookings.every(
+      (b) =>
+        !intervalsOverlap(
+          candidateWin.publicStartMin,
+          candidateWin.publicEndMin + params.doctorTurnaroundMin,
+          parseTimeToMinutes(b.hora_publica_inicio),
+          parseTimeToMinutes(b.hora_publica_fin) + params.doctorTurnaroundMin,
+        ),
+    );
+    if (!doctorIsFree) {
+      continue;
+    }
 
     // 1. Buscar al menos un quirofano activo libre durante todo [realStartMin, realEndMin]
     const freeOr = params.activeOrs.find((or) => {
@@ -286,7 +327,11 @@ export function findAvailableSlots(input: FindAvailableSlotsInput): SearchAvaila
   const roundingMultipleMin = input.roundingMultipleMin ?? 15;
   const stepMinutes = input.stepMinutes ?? 30;
   const maxOptions = input.maxOptions ?? 3;
+  const doctorTurnaroundMin = input.doctorTurnaroundMin ?? 30;
   const nowEpochSeconds = input.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
+  const earliestPublicStartOverrideMin = input.horaMinimaInicio
+    ? parseTimeToMinutes(input.horaMinimaInicio)
+    : undefined;
 
   const multiplier = input.doctor.multiplicadores[input.procedimiento.slug] ?? 1.0;
   const surgeryDurationMin = calculateSurgeryDurationMin(
@@ -306,6 +351,9 @@ export function findAvailableSlots(input: FindAvailableSlotsInput): SearchAvaila
   const primaryOutcome = searchInShift({
     fecha: input.fecha,
     shift: primaryShift,
+    doctorId: input.doctor.doctor_id,
+    doctorTurnaroundMin,
+    earliestPublicStartOverrideMin,
     surgeryDurationMin,
     impuntualidadBufferMin,
     procedimiento: input.procedimiento,
@@ -330,6 +378,9 @@ export function findAvailableSlots(input: FindAvailableSlotsInput): SearchAvaila
   const fallbackOutcome = searchInShift({
     fecha: input.fecha,
     shift: alternateShift,
+    doctorId: input.doctor.doctor_id,
+    doctorTurnaroundMin,
+    earliestPublicStartOverrideMin,
     surgeryDurationMin,
     impuntualidadBufferMin,
     procedimiento: input.procedimiento,

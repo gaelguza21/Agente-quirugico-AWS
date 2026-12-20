@@ -47,6 +47,10 @@ export const SCHEDULER_TOOL_DECLARATIONS: GeminiFunctionTool[] = [
           enum: ['MORNING', 'AFTERNOON'],
           description: 'Turno solicitado explicitamente si el usuario pide manana o tarde; omitir para usar el turno preferido del doctor.',
         },
+        hora_minima_inicio: {
+          type: 'string',
+          description: 'Hora minima opcional de inicio publico en formato HH:mm (ej. "09:30"). Usar para encadenar una segunda cirugia contigua despues de que termina la primera + 30 min de margen.',
+        },
       },
       required: ['doctor_id', 'procedimiento', 'fecha'],
     },
@@ -91,6 +95,26 @@ export const SCHEDULER_TOOL_DECLARATIONS: GeminiFunctionTool[] = [
         },
       },
       required: ['slot_id', 'fecha', 'datos_paciente'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'consultar_citas_agendadas',
+    description:
+      'Consulta todas las reservas confirmadas y aun vigentes del doctor en DynamoDB. Usar cuando el usuario pregunte por sus citas, cirugias agendadas o reservas existentes. No expone colchones internos ni tiempos ocultos de sanitizacion.',
+    parameters: {
+      type: 'object',
+      properties: {
+        doctor_id: {
+          type: 'string',
+          description: 'Identificador unico del doctor.',
+        },
+        fecha: {
+          type: 'string',
+          description: 'Fecha opcional en formato YYYY-MM-DD para filtrar citas de un dia especifico; omitir para listar todas las citas vigentes futuras.',
+        },
+      },
+      required: ['doctor_id'],
     },
   },
 ];
