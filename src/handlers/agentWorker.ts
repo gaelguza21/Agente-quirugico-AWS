@@ -111,17 +111,17 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
 
   const roundingMinutes = Number(process.env.HOSPITAL_ROUNDING_MINUTES ?? '15');
   const lockTtlSeconds = Number(process.env.LOCK_TTL_SECONDS ?? '600');
-  const serviceTier = process.env.GEMINI_SERVICE_TIER ?? 'flex';
-  const geminiTimeoutMs = Number(process.env.GEMINI_TIMEOUT_MS ?? '300000');
+  const serviceTier = process.env.GEMINI_SERVICE_TIER ?? 'standard';
+  const geminiTimeoutMs = Number(process.env.GEMINI_TIMEOUT_MS ?? '25000');
   const hospitalTimezone = process.env.HOSPITAL_TIMEZONE ?? 'America/Los_Angeles';
   const previousInteractionId = await repo.getChatSessionInteractionId(incoming.contactId);
 
-  // 3. Orquestacion con Gemini en modo Flex con memoria conversacional + red de seguridad ante saturacion
+  // 3. Orquestacion con Gemini (flash-lite standard por defecto para respuestas en ~2s y minimo costo)
   let agentResult: { replyText: string; interactionId?: string };
   try {
     agentResult = await runSchedulingAgent({
       apiKey: geminiApiKey,
-      model: process.env.GEMINI_MODEL ?? 'gemini-4-hydrogen',
+      model: process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite',
       serviceTier,
       timeoutMs: geminiTimeoutMs,
       hospitalTimezone,

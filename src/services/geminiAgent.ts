@@ -95,47 +95,57 @@ async function sleepMs(ms: number): Promise<void> {
 async function createInteractionWithResilience(
   interactionsApi: { create: (req: Record<string, unknown>) => Promise<InteractionResponse> },
   req: Record<string, unknown>,
+  state: { activeModel: string; activeTier: string; fellBack: boolean },
   fallbackModel: string,
 ): Promise<InteractionResponse> {
-  const backoffDelays = [2000, 5000, 10000];
-  let lastError: unknown;
+  const effectiveReq = {
+    ...req,
+    model: state.activeModel,
+    service_tier: state.activeTier,
+  };
 
-  for (let attempt = 0; attempt <= backoffDelays.length; attempt += 1) {
+  let lastError: unknown;
+  const maxAttempts = state.fellBack ? 1 : 2; // 1 reintento rapido (1.5s) antes del fallback
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      return await interactionsApi.create(req);
+      return await interactionsApi.create(effectiveReq);
     } catch (err: unknown) {
       lastError = err;
       if (!isRetryableGeminiError(err)) {
         throw err;
       }
-      if (attempt < backoffDelays.length) {
+      if (attempt + 1 < maxAttempts) {
         console.warn('GEMINI_RETRY_BACKOFF', {
           attempt: attempt + 1,
-          model: req.model,
-          serviceTier: req.service_tier,
-          delayMs: backoffDelays[attempt],
+          model: state.activeModel,
+          serviceTier: state.activeTier,
+          delayMs: 1500,
         });
-        await sleepMs(backoffDelays[attempt]!);
+        await sleepMs(1500);
       }
     }
   }
 
-  // Fallback automatico a modelo flash-lite en tier standard si Flex/modelo principal sigue saturado (503)
-  console.warn('GEMINI_FALLBACK_MODEL', {
-    fromModel: req.model,
-    toModel: fallbackModel,
-    fromTier: req.service_tier,
-    toTier: 'standard',
-  });
-  try {
+  if (!state.fellBack && state.activeModel !== fallbackModel) {
+    console.warn('GEMINI_FALLBACK_MODEL', {
+      fromModel: state.activeModel,
+      toModel: fallbackModel,
+      fromTier: state.activeTier,
+      toTier: 'standard',
+    });
+    state.activeModel = fallbackModel;
+    state.activeTier = 'standard';
+    state.fellBack = true;
+
     return await interactionsApi.create({
       ...req,
-      model: fallbackModel,
-      service_tier: 'standard',
+      model: state.activeModel,
+      service_tier: state.activeTier,
     });
-  } catch {
-    throw lastError;
   }
+
+  throw lastError;
 }
 
 export async function runSchedulingAgent(params: {
@@ -152,15 +162,18 @@ export async function runSchedulingAgent(params: {
   toolHandlers: ToolHandlers;
   maxToolRounds?: number;
 }): Promise<AgentRunResult> {
-  const timeoutMs = params.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? '300000');
-  const serviceTier = params.serviceTier ?? process.env.GEMINI_SERVICE_TIER ?? 'flex';
+  const timeoutMs = params.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? '25000');
+  const serviceTier = params.serviceTier ?? process.env.GEMINI_SERVICE_TIER ?? 'standard';
   const timeZone = params.hospitalTimezone ?? process.env.HOSPITAL_TIMEZONE ?? 'America/Los_Angeles';
   const client = new GoogleGenAI({
     apiKey: params.apiKey,
     httpOptions: { timeout: timeoutMs },
   });
-  const model = params.model ?? process.env.GEMINI_MODEL ?? 'gemini-4-hydrogen';
-  const fallbackModel = params.fallbackModel ?? process.env.GEMINI_FALLBACK_MODEL ?? 'gemini-3.5-flash-lite';
+  const model = params.model ?? process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite';
+  const fallbackModel =
+    params.fallbackModel ??
+    process.env.GEMINI_FALLBACK_MODEL ??
+    (model === 'gemini-3.5-flash-lite' ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite');
   const systemInstruction = buildSystemInstruction(params.channel, params.doctorId, timeZone);
   const maxRounds = params.maxToolRounds ?? 5;
 
@@ -168,13 +181,17 @@ export async function runSchedulingAgent(params: {
     create: (req: Record<string, unknown>) => Promise<InteractionResponse>;
   };
 
+  const resilienceState = {
+    activeModel: model,
+    activeTier: serviceTier,
+    fellBack: false,
+  };
+
   let interaction: InteractionResponse;
   try {
     interaction = await createInteractionWithResilience(
       interactionsApi,
       {
-        model,
-        service_tier: serviceTier,
         system_instruction: systemInstruction,
         tools: SCHEDULER_TOOL_DECLARATIONS,
         ...(params.previousInteractionId
@@ -182,6 +199,7 @@ export async function runSchedulingAgent(params: {
           : {}),
         input: params.userMessage,
       },
+      resilienceState,
       fallbackModel,
     );
   } catch (err: unknown) {
@@ -190,12 +208,11 @@ export async function runSchedulingAgent(params: {
       interaction = await createInteractionWithResilience(
         interactionsApi,
         {
-          model,
-          service_tier: serviceTier,
           system_instruction: systemInstruction,
           tools: SCHEDULER_TOOL_DECLARATIONS,
           input: params.userMessage,
         },
+        resilienceState,
         fallbackModel,
       );
     } else {
@@ -256,13 +273,12 @@ export async function runSchedulingAgent(params: {
     interaction = await createInteractionWithResilience(
       interactionsApi,
       {
-        model,
-        service_tier: serviceTier,
         system_instruction: systemInstruction,
         tools: SCHEDULER_TOOL_DECLARATIONS,
         previous_interaction_id: interaction.id,
         input: functionResults,
       },
+      resilienceState,
       fallbackModel,
     );
   }

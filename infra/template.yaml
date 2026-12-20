@@ -36,16 +36,16 @@ Parameters:
     Description: API Key de Google AI Studio (Gemini).
   GeminiModel:
     Type: String
-    Default: gemini-4-hydrogen
-    Description: Modelo Gemini utilizado para interpretacion semantica y Function Calling.
+    Default: gemini-3.5-flash-lite
+    Description: Modelo Gemini utilizado para interpretacion semantica y Function Calling (rapido y de minimo costo).
   GeminiServiceTier:
     Type: String
-    Default: flex
+    Default: standard
     AllowedValues:
-      - flex
       - standard
+      - flex
       - priority
-    Description: Tier de inferencia de Gemini (flex reduce 50% el costo a cambio de mayor latencia asincrona).
+    Description: Tier de inferencia de Gemini (standard responde en ~2s; flex solo para cargas no interactivas).
   HospitalRoundingMinutes:
     Type: Number
     Default: 15
@@ -210,7 +210,7 @@ Resources:
           GEMINI_API_KEY: !Ref GeminiApiKey
           GEMINI_MODEL: !Ref GeminiModel
           GEMINI_SERVICE_TIER: !Ref GeminiServiceTier
-          GEMINI_TIMEOUT_MS: '300000'
+          GEMINI_TIMEOUT_MS: '25000'
       Policies:
         - Version: '2012-10-17'
           Statement:
