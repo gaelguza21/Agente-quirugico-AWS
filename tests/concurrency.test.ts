@@ -80,6 +80,7 @@ function createInMemoryDynamoMock(): DynamoDBDocumentClient {
           ...(vals[':roomAppt'] !== undefined ? { ghl_room_appointment_id: vals[':roomAppt'] } : {}),
           ...(vals[':syncErr'] !== undefined ? { ghl_sync_error: vals[':syncErr'] } : {}),
           ...(vals[':cancelled'] !== undefined ? { estado: vals[':cancelled'] } : {}),
+          ...(vals[':syncStatus'] !== undefined ? { ghl_sync_status: vals[':syncStatus'] } : {}),
           ...(vals[':failed'] !== undefined ? { ghl_sync_status: vals[':failed'] } : {}),
           ...(vals[':reason'] !== undefined ? { ghl_sync_error: vals[':reason'] } : {}),
         };
@@ -346,5 +347,62 @@ describe('Control de concurrencia, locks TTL e idempotencia (DynamoRepo)', () =>
       fecha: '2026-12-25',
     });
     expect(onlyDec25.map((b) => b.slot_id)).toEqual(['future-1']);
+  });
+
+  it('busca reserva por folio completo o corto solo del doctor dueno y cancela liberando el indice', async () => {
+    const repo = new DynamoRepo({
+      tableName: 'HospitalQuirurgicoTest',
+      client: createInMemoryDynamoMock(),
+    });
+    const nowEpoch = 1797790000;
+
+    const booking: BookingItem = {
+      PK: 'DATE#2026-12-25',
+      SK: buildBookingSk('Q1', '09:00', 'ab12cd34'),
+      slot_id: 'ab12cd34',
+      fecha: '2026-12-25',
+      quirofano_id: 'Q1',
+      estado: 'LOCKED',
+      canal_origen: 'IG',
+      doctor_id: 'doc-01',
+      procedimiento: 'manga-gastrica',
+      hora_publica_inicio: '09:00',
+      hora_publica_fin: '10:30',
+      bloqueo_real_inicio: '09:00',
+      bloqueo_real_fin: '11:00',
+      ts_solicitud: '2026-12-20T10:00:00Z',
+      hora_agendada_publica: '2026-12-25T09:00:00',
+      ttl: nowEpoch + 600,
+    };
+
+    await repo.createSlotLock(booking);
+    await repo.confirmSlotLock({
+      fecha: booking.fecha,
+      sk: booking.SK,
+      paciente: { nombre: 'Rosa Gonzales' },
+      nowEpochSeconds: nowEpoch,
+    });
+
+    // Encuentra por folio completo y por slot corto (case-insensitive)
+    const byFull = await repo.findDoctorBookingByFolio('doc-01', 'qx-20261225-ab12cd34');
+    expect(byFull?.slot_id).toBe('ab12cd34');
+    const byShort = await repo.findDoctorBookingByFolio('doc-01', 'AB12CD34');
+    expect(byShort?.slot_id).toBe('ab12cd34');
+
+    // No permite acceder a reservas de otro doctor
+    const otherDoc = await repo.findDoctorBookingByFolio('doc-99', 'QX-20261225-AB12CD34');
+    expect(otherDoc).toBeNull();
+
+    // Cancela con estado SYNCED y verifica que desaparece de citas vigentes
+    const cancelled = await repo.cancelBooking(booking.fecha, booking.SK, 'CANCELADA_POR_DOCTOR', 'SYNCED');
+    expect(cancelled.estado).toBe('CANCELLED');
+    expect(cancelled.ghl_sync_status).toBe('SYNCED');
+
+    const upcomingAfter = await repo.getUpcomingDoctorBookings({
+      doctorId: 'doc-01',
+      currentDate: '2026-12-20',
+      currentTime: '10:00',
+    });
+    expect(upcomingAfter).toEqual([]);
   });
 });

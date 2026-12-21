@@ -17,6 +17,14 @@ export interface ToolHandlers {
     datos_paciente: PacienteData;
   }) => Promise<unknown>;
   consultar_citas_agendadas: (args: { doctor_id: string; fecha?: string }) => Promise<unknown>;
+  reagendar_o_cancelar_reserva: (args: {
+    accion: 'CANCELAR' | 'REAGENDAR';
+    doctor_id: string;
+    folio: string;
+    motivo?: string;
+    nuevo_slot_id?: string;
+    nueva_fecha?: string;
+  }) => Promise<unknown>;
 }
 
 interface InteractionStep {
@@ -72,7 +80,8 @@ function buildSystemInstruction(channel: ChannelType, doctorId: string, timeZone
     '6. Si reservar_quirofano_y_habitacion devuelve error que inicia con YA_CONFIRMADO o FALTA_NOMBRE_PACIENTE, NO vuelvas a llamar a buscar_bloques_disponibles; informa con claridad el estado (si ya esta confirmado da el folio, si falta el nombre pidelo). Si devuelve confirmado=false por expiracion real de lock o por horario ocupado manualmente por coordinacion, llama INMEDIATAMENTE a buscar_bloques_disponibles para la misma fecha antes de responder.',
     '7. Si el usuario pregunta por sus citas, cirugias agendadas o reservas existentes/vigentes, llama de inmediato a consultar_citas_agendadas con el doctor_id identificado (y fecha opcional solo si indico un dia especifico). Si no tiene citas vigentes, indicalo con claridad.',
     '8. El mismo doctor NO puede realizar dos cirugias al mismo tiempo ni en quirofanos distintos simultaneos. Si el usuario pide 2 o mas procedimientos el mismo dia, presentalos siempre sin empalmes (respetando internamente el margen de 30 min tras el fin de la primera), pero SIN mencionar al usuario frases como "horario consecutivo" ni "margen de 30 min"; muestra solo las horas disponibles de manera natural. Si despues elige un horario distinto para el primero, vuelve a buscar el segundo pasando hora_minima_inicio = fin_del_primero + 30 min.',
-    `9. ${channelStyle}`,
+    '9. Para CANCELAR o REAGENDAR una reserva: si no conoces su folio, llama primero a consultar_citas_agendadas. Si hay ambiguedad sobre cual cita modificar, pregunta brevemente antes de ejecutar. Para CANCELAR usa reagendar_o_cancelar_reserva con accion="CANCELAR". Para REAGENDAR busca primero nuevas opciones con buscar_bloques_disponibles (sin exponer slot_id ni margenes internos), deja que el usuario elija y luego llama a reagendar_o_cancelar_reserva con accion="REAGENDAR", nuevo_slot_id y nueva_fecha.',
+    `10. ${channelStyle}`,
   ].join('\n');
 }
 
@@ -264,6 +273,17 @@ export async function runSchedulingAgent(params: {
             args as {
               doctor_id: string;
               fecha?: string;
+            },
+          );
+        } else if (toolName === 'reagendar_o_cancelar_reserva') {
+          result = await params.toolHandlers.reagendar_o_cancelar_reserva(
+            args as {
+              accion: 'CANCELAR' | 'REAGENDAR';
+              doctor_id: string;
+              folio: string;
+              motivo?: string;
+              nuevo_slot_id?: string;
+              nueva_fecha?: string;
             },
           );
         } else {

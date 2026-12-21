@@ -12,6 +12,7 @@ import type {
   BookingItem,
   ChannelType,
   DoctorProfile,
+  GhlSyncStatus,
   HabitacionConfig,
   PacienteData,
   ProcedimientoConfig,
@@ -270,6 +271,34 @@ export class DynamoRepo {
   }
 
   /**
+   * Busca una reserva perteneciente al doctor por folio completo (QX-YYYYMMDD-SLOTID)
+   * o por slot_id corto, usando unicamente el indice DOCTOR#<doctor_id>.
+   */
+  async findDoctorBookingByFolio(doctorId: string, folio: string): Promise<BookingItem | null> {
+    const normalizedInput = folio.trim().toUpperCase();
+    if (!normalizedInput) return null;
+
+    const result = await this.docClient.send(
+      new QueryCommand({
+        TableName: this.tableName,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': `DOCTOR#${doctorId}`,
+          ':prefix': 'BOOK#',
+        },
+      }),
+    );
+
+    const items = (result.Items ?? []) as BookingItem[];
+    return (
+      items.find((b) => {
+        const fullFolio = `QX-${b.fecha.replace(/-/g, '')}-${b.slot_id.toUpperCase()}`;
+        return fullFolio === normalizedInput || b.slot_id.toUpperCase() === normalizedInput;
+      }) ?? null
+    );
+  }
+
+  /**
    * Consulta en O(1) Query todas las reservas confirmadas y aun vigentes de un doctor
    * usando el indice invertido PK=DOCTOR#<doctor_id>, SK=BOOK#<fecha>#<HH:mm>#<slot_id>.
    * Opcionalmente filtra por una fecha especifica (YYYY-MM-DD).
@@ -404,18 +433,23 @@ export class DynamoRepo {
   }
 
   /**
-   * Cancela una reserva en DynamoDB (ej. rollback por prioridad manual en GHL),
+   * Cancela una reserva en DynamoDB (cancelacion solicitada por doctor, reagendamiento o rollback),
    * liberando el bloque inmediatamente para futuras busquedas y marcando su indice como CANCELLED.
    */
-  async cancelBooking(fecha: string, sk: string, reason: string): Promise<BookingItem> {
+  async cancelBooking(
+    fecha: string,
+    sk: string,
+    reason: string,
+    ghlSyncStatus: GhlSyncStatus = 'FAILED',
+  ): Promise<BookingItem> {
     const result = await this.docClient.send(
       new UpdateCommand({
         TableName: this.tableName,
         Key: { PK: `DATE#${fecha}`, SK: sk },
-        UpdateExpression: 'SET estado = :cancelled, ghl_sync_status = :failed, ghl_sync_error = :reason',
+        UpdateExpression: 'SET estado = :cancelled, ghl_sync_status = :syncStatus, ghl_sync_error = :reason',
         ExpressionAttributeValues: {
           ':cancelled': 'CANCELLED',
-          ':failed': 'FAILED',
+          ':syncStatus': ghlSyncStatus,
           ':reason': reason,
         },
         ReturnValues: 'ALL_NEW',

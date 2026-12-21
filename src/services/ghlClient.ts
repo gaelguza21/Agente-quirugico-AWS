@@ -445,4 +445,31 @@ export class GhlClient {
 
     return (await response.json()) as { id?: string };
   }
+
+  /**
+   * Cancela una cita existente en el calendario de GHL API v2.
+   */
+  async cancelCalendarAppointment(appointmentId: string): Promise<boolean> {
+    if (!this.apiKey || !appointmentId) {
+      return false;
+    }
+
+    const response = await fetch(
+      `${this.baseUrl}/calendars/events/appointments/${encodeURIComponent(appointmentId)}`,
+      {
+        method: 'PUT',
+        headers: this.headers,
+        body: JSON.stringify({
+          appointmentStatus: 'cancelled',
+        }),
+      },
+    );
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Error cancelando cita en calendario GHL (${response.status}): ${errorText}`);
+    }
+
+    return true;
+  }
 }

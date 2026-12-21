@@ -117,4 +117,41 @@ export const SCHEDULER_TOOL_DECLARATIONS: GeminiFunctionTool[] = [
       required: ['doctor_id'],
     },
   },
+  {
+    type: 'function',
+    name: 'reagendar_o_cancelar_reserva',
+    description:
+      'Cancela una reserva confirmada existente o la reagenda a un nuevo slot previamente bloqueado por buscar_bloques_disponibles. Solo opera sobre reservas del mismo doctor_id. Al reagendar, confirma primero el nuevo horario antes de cancelar el anterior para nunca perder la cirugia.',
+    parameters: {
+      type: 'object',
+      properties: {
+        accion: {
+          type: 'string',
+          enum: ['CANCELAR', 'REAGENDAR'],
+          description: 'CANCELAR para anular la reserva y liberar quirofano/habitacion; REAGENDAR para moverla a un nuevo horario.',
+        },
+        doctor_id: {
+          type: 'string',
+          description: 'Identificador unico del doctor propietario de la reserva.',
+        },
+        folio: {
+          type: 'string',
+          description: 'Folio de la reserva existente (ej. QX-20261221-AB12CD34), obtenido con consultar_citas_agendadas.',
+        },
+        motivo: {
+          type: 'string',
+          description: 'Motivo opcional de cancelacion o reagendamiento.',
+        },
+        nuevo_slot_id: {
+          type: 'string',
+          description: 'Requerido cuando accion="REAGENDAR". Identificador interno del nuevo bloque devuelto por buscar_bloques_disponibles.',
+        },
+        nueva_fecha: {
+          type: 'string',
+          description: 'Requerido cuando accion="REAGENDAR". Nueva fecha en formato YYYY-MM-DD.',
+        },
+      },
+      required: ['accion', 'doctor_id', 'folio'],
+    },
+  },
 ];

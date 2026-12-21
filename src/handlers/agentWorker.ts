@@ -532,6 +532,257 @@ export const handler = async (incoming: IncomingGhlMessage): Promise<void> => {
           })),
         };
       },
+
+      reagendar_o_cancelar_reserva: async ({
+        accion,
+        doctor_id,
+        folio,
+        motivo,
+        nuevo_slot_id,
+        nueva_fecha,
+      }) => {
+        const original = await repo.findDoctorBookingByFolio(doctor_id, folio);
+        if (!original) {
+          return {
+            exito: false,
+            accion,
+            error:
+              'NO_ENCONTRADA: No se encontro una reserva con ese folio para este doctor. Verifica las citas vigentes con consultar_citas_agendadas.',
+          };
+        }
+
+        const originalFolio = `QX-${original.fecha.replace(/-/g, '')}-${original.slot_id.toUpperCase()}`;
+        if (original.estado === 'CANCELLED') {
+          return {
+            exito: false,
+            accion,
+            folio: originalFolio,
+            error: 'YA_CANCELADA: Esta reserva ya se encontraba cancelada.',
+          };
+        }
+        if (original.estado !== 'CONFIRMED') {
+          return {
+            exito: false,
+            accion,
+            folio: originalFolio,
+            error: 'ESTADO_INVALIDO: Solo se pueden cancelar o reagendar reservas confirmadas.',
+          };
+        }
+
+        const originalDateSk = buildBookingSk(
+          original.quirofano_id,
+          original.hora_publica_inicio,
+          original.slot_id,
+        );
+        const catalogs = await repo.getCatalogs();
+        const orNames = new Map(catalogs.quirofanos.map((q) => [q.id, q.nombre]));
+        const roomNames = new Map(catalogs.habitaciones.map((h) => [h.id, h.nombre]));
+        const procNames = new Map(catalogs.procedimientos.map((p) => [p.slug, p.nombre]));
+
+        const cancelOriginalInGhl = async (): Promise<boolean> => {
+          let failed = false;
+          for (const apptId of [original.ghl_or_appointment_id, original.ghl_room_appointment_id]) {
+            if (!apptId) continue;
+            try {
+              await ghlClient.cancelCalendarAppointment(apptId);
+            } catch (err: unknown) {
+              failed = true;
+              console.error('ALERTA_CANCEL_GHL_FALLIDO', {
+                folio: originalFolio,
+                apptId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          return failed;
+        };
+
+        if (accion === 'CANCELAR') {
+          const ghlCancelFailed = await cancelOriginalInGhl();
+          await repo.cancelBooking(
+            original.fecha,
+            originalDateSk,
+            motivo ?? 'CANCELADA_POR_DOCTOR',
+            ghlCancelFailed ? 'FAILED' : 'SYNCED',
+          );
+          return {
+            exito: true,
+            accion: 'CANCELAR',
+            folio: originalFolio,
+            fecha: original.fecha,
+            hora_publica_inicio: original.hora_publica_inicio,
+            hora_publica_fin: original.hora_publica_fin,
+            quirofano: orNames.get(original.quirofano_id) ?? original.quirofano_id,
+            procedimiento: procNames.get(original.procedimiento) ?? original.procedimiento,
+            paciente: original.paciente?.nombre ?? 'Por confirmar',
+            ...(ghlCancelFailed ? { sync_ghl_pendiente: true } : {}),
+          };
+        }
+
+        // accion === 'REAGENDAR'
+        if (!nuevo_slot_id || !nueva_fecha) {
+          return {
+            exito: false,
+            accion: 'REAGENDAR',
+            folio: originalFolio,
+            error:
+              'FALTAN_DATOS_NUEVO_HORARIO: Busca primero opciones con buscar_bloques_disponibles y envia nuevo_slot_id y nueva_fecha.',
+          };
+        }
+
+        const newLock = await repo.findBookingBySlotId(nueva_fecha, nuevo_slot_id);
+        if (!newLock || newLock.estado !== 'LOCKED') {
+          return {
+            exito: false,
+            accion: 'REAGENDAR',
+            folio: originalFolio,
+            error:
+              'NUEVO_SLOT_NO_DISPONIBLE: El nuevo horario ya no esta disponible o expiro. Busca nuevas opciones disponibles.',
+          };
+        }
+
+        const paciente = original.paciente ?? { nombre: 'Por confirmar' };
+        let confirmedNew: BookingItem;
+        try {
+          confirmedNew = await repo.confirmSlotLock({
+            fecha: nueva_fecha,
+            sk: newLock.SK,
+            paciente,
+          });
+        } catch (err: unknown) {
+          if (err instanceof LockExpiredError) {
+            return {
+              exito: false,
+              accion: 'REAGENDAR',
+              folio: originalFolio,
+              error:
+                'NUEVO_SLOT_EXPIRADO: El bloqueo del nuevo horario expiro antes de confirmar. Tu reserva original sigue intacta.',
+            };
+          }
+          throw err;
+        }
+
+        const newFolio = `QX-${nueva_fecha.replace(/-/g, '')}-${confirmedNew.slot_id.toUpperCase()}`;
+        const newOrConfig = catalogs.quirofanos.find((q) => q.id === confirmedNew.quirofano_id);
+        const newRoomConfig = confirmedNew.habitacion_id
+          ? catalogs.habitaciones.find((h) => h.id === confirmedNew.habitacion_id)
+          : undefined;
+        const procLabel = procNames.get(confirmedNew.procedimiento) ?? confirmedNew.procedimiento;
+        const doctorProfile = await repo.getDoctorProfile(confirmedNew.doctor_id);
+        const doctorName = doctorProfile?.nombre ?? confirmedNew.doctor_id;
+
+        const newNotes = [
+          `Folio: ${newFolio} (reagendado desde ${originalFolio})`,
+          `Doctor encargado: ${doctorName} (${confirmedNew.doctor_id})`,
+          `Procedimiento: ${procLabel}`,
+          `Paciente: ${paciente.nombre}`,
+          paciente.telefono ? `Tel. paciente: ${paciente.telefono}` : null,
+          `Quirofano: ${newOrConfig?.nombre ?? confirmedNew.quirofano_id}`,
+          newRoomConfig ? `Habitacion: ${newRoomConfig.nombre}` : null,
+          motivo ? `Motivo reagendamiento: ${motivo}` : null,
+          paciente.notas ? `Notas: ${paciente.notas}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        let ghlSyncFailed = false;
+        try {
+          const orAppt =
+            newOrConfig?.ghl_calendar_id && incoming.contactId
+              ? await ghlClient.createCalendarAppointment({
+                  calendarId: newOrConfig.ghl_calendar_id,
+                  contactId: incoming.contactId,
+                  title: `[${newFolio}] ${procLabel} | Pac: ${paciente.nombre} | ${doctorName}`,
+                  startTimeIso: formatLocalIsoWithOffset(
+                    nueva_fecha,
+                    confirmedNew.hora_publica_inicio,
+                    hospitalTimezone,
+                  ),
+                  endTimeIso: formatLocalIsoWithOffset(
+                    nueva_fecha,
+                    confirmedNew.hora_publica_fin,
+                    hospitalTimezone,
+                  ),
+                  notes: newNotes,
+                })
+              : {};
+
+          const roomAppt =
+            newRoomConfig?.ghl_calendar_id &&
+            confirmedNew.hab_inicio &&
+            confirmedNew.hab_fin &&
+            incoming.contactId
+              ? await ghlClient.createCalendarAppointment({
+                  calendarId: newRoomConfig.ghl_calendar_id,
+                  contactId: incoming.contactId,
+                  title: `[${newFolio}] Recuperacion | Pac: ${paciente.nombre} | ${doctorName} (${confirmedNew.quirofano_id})`,
+                  startTimeIso: formatLocalIsoWithOffset(
+                    nueva_fecha,
+                    confirmedNew.hab_inicio,
+                    hospitalTimezone,
+                  ),
+                  endTimeIso: formatLocalIsoWithOffset(
+                    nueva_fecha,
+                    confirmedNew.hab_fin,
+                    hospitalTimezone,
+                  ),
+                  notes: newNotes,
+                })
+              : {};
+
+          await repo.updateGhlSyncResult({
+            fecha: nueva_fecha,
+            sk: confirmedNew.SK,
+            status: 'SYNCED',
+            ghlOrAppointmentId: orAppt.id,
+            ghlRoomAppointmentId: roomAppt.id,
+          });
+        } catch (syncErr: unknown) {
+          ghlSyncFailed = true;
+          const errMsg =
+            syncErr instanceof Error ? syncErr.message : 'Error desconocido sincronizando GHL';
+          console.error('ALERTA_SYNC_GHL_REAGENDA_FALLIDO', {
+            folio: newFolio,
+            fecha: nueva_fecha,
+            error: errMsg,
+          });
+          await repo.updateGhlSyncResult({
+            fecha: nueva_fecha,
+            sk: confirmedNew.SK,
+            status: 'FAILED',
+            error: errMsg,
+          });
+        }
+
+        const ghlCancelFailed = await cancelOriginalInGhl();
+        await repo.cancelBooking(
+          original.fecha,
+          originalDateSk,
+          `REAGENDADA_A_${newFolio}`,
+          ghlCancelFailed ? 'FAILED' : 'SYNCED',
+        );
+
+        return {
+          exito: true,
+          accion: 'REAGENDAR',
+          folio_anterior: originalFolio,
+          folio_nuevo: newFolio,
+          fecha: nueva_fecha,
+          hora_publica_inicio: confirmedNew.hora_publica_inicio,
+          hora_publica_fin: confirmedNew.hora_publica_fin,
+          quirofano: orNames.get(confirmedNew.quirofano_id) ?? confirmedNew.quirofano_id,
+          procedimiento: procLabel,
+          paciente: paciente.nombre,
+          ...(confirmedNew.habitacion_id
+            ? {
+                habitacion: roomNames.get(confirmedNew.habitacion_id) ?? confirmedNew.habitacion_id,
+                hab_inicio: confirmedNew.hab_inicio,
+                hab_fin: confirmedNew.hab_fin,
+              }
+            : {}),
+          ...(ghlSyncFailed || ghlCancelFailed ? { sync_ghl_pendiente: true } : {}),
+        };
+      },
       },
     });
   } catch (err: unknown) {
